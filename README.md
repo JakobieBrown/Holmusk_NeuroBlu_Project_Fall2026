@@ -7,7 +7,7 @@
 
 ## Project Overview
 
-This project builds a machine learning pipeline to predict 90-day hospitalisation risk in adult patients diagnosed with Major Depressive Disorder (MDD), using inpatient admissions following outpatient visits as the target outcome.
+This project builds a machine learning pipeline to predict 90-day hospitalisation risk in adult patients diagnosed with Major Depressive Disorder (MDD). The target outcome is any (all-cause) inpatient admission within 90 days after a patient's first MDD diagnosis.
 
 ---
 
@@ -17,13 +17,13 @@ This project builds a machine learning pipeline to predict 90-day hospitalisatio
 |---|---|
 | Jakobie Brown | Team Lead, Documentation + Model Engineer + Research + SQL |
 | Kateryna Saienko | Documentation + Model Engineer + Research + SQL |
-| Aaron Slather | Documentation + Model Engineer + Research + SQL |
+| Aaron Sather | Documentation + Model Engineer + Research + SQL |
 
 ---
 
 ## Research Question
 
-> Among adult patients diagnosed with Major Depressive Disorder, which clinical variables (medications, lab values, diagnoses, procedures, and demographics) are predictive of inpatient hospitalisation within 90 days of an outpatient visit?
+> Among adult patients diagnosed with Major Depressive Disorder, which clinical variables (medications, lab values, diagnoses, procedures, and demographics) are predictive of inpatient hospitalisation within 90 days of their first MDD diagnosis?
 
 ---
 
@@ -37,15 +37,23 @@ This project uses the **OMOP Common Data Model** via the NeuroBlu platform. Key 
 | `condition_occurrence` | Diagnoses - define the cohort, gather data for variables  |
 | `measurement` | Gather variables from PHQ-9 and C-SSRS |
 | `measurement_lookup` | Concept definitions for measurement values and units |
-| `visit_occurance` | Gather previous psychiatric inpatient visits |
-| `care_site` | Determine inpatient visit is with a psychiatric unit |
+| `visit_occurrence` | Gather previous psychiatric inpatient visits (features) and inpatient admissions after the index date (outcome) |
+| `care_site` | Determine a previous inpatient visit was with a psychiatric unit (features only) |
+| `observation_period` | Check each patient has enough history before and follow-up after the index date |
 | `diagnosis_lookup` | Concept definitions for diagnoses |
 
 ### Cohort Definition
 
 - **Inclusion:** Patients with diagnosis for MDD 
 - **Index Date:** First diagnosis date
-- **Requirements:** Minimum Age 18 at diagnosis
+- **Requirements:** Minimum Age 18 at diagnosis; at least 12 months of observation before the index date and 90 days after it
+- **Exclusion:** Patients already in an inpatient stay on the index date
+
+### Outcome (`hospitalized_90d`)
+
+- **1** if the patient has any inpatient admission (`visit_concept_id = 9201`) that starts after the index date and no later than 90 days after it; **0** otherwise.
+- This counts all inpatient admissions, not only psychiatric ones, which is the outcome Holmusk asked for. We first tried psychiatric-only admissions; all-cause also gave higher ROC-AUC and PR-AUC for every model. Results should be read as all-cause hospitalisation risk.
+- The hospitalisation rate drops sharply from 2019 onward (about 3–4% per year before, about 0.5–0.6% after).
 
 ### Features
 

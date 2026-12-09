@@ -7,9 +7,9 @@ setattr(pd, "Float64Index", pd.Index)
 
 import neuroblu as nb
 import numpy as np
-from sklearn.impute import SimpleImputer
 from sklearn.metrics import roc_auc_score
 import Models
+import Plots
 import Queries
 
 # ---- settings ----
@@ -34,6 +34,9 @@ APPLY_TAIL_CUTOFF = True     # negatives need full follow-up but positives don't
 USE_RANDOM_FOREST = False    # slow on millions of rows
 LEAKAGE_AUC_FLAG = 0.75      # single-feature AUC above this is flagged
 SUSPICIOUS_TEST_AUC = 0.90   # test ROC-AUC above this is flagged
+TUNE_HYPERPARAMETERS = True  # random search over model settings before the final fit
+TUNE_TRIALS = 20             # settings tried per model (plus the current defaults)
+TUNE_SAMPLE_ROWS = 300_000   # rows of train (and of validation) each try uses, to keep it fast
 
 
 def load_dataframe(name, sql):
@@ -226,13 +229,10 @@ def main():
 
         feature_names = [f for f in feature_names if f not in sparse_cols]
 
-    imputer = SimpleImputer(strategy="median")
+    # missing values are left as NaN: xgboost, lightgbm and catboost learn where to send them, so "never measured"
+    # stays different from a typical value. Models that can't take NaN fill them inside their own pipeline (Models.py)
 
-    X_train = pd.DataFrame(imputer.fit_transform(X_train), columns=feature_names)
-
-    X_val = pd.DataFrame(imputer.transform(X_val), columns=feature_names)
-
-    X_test = pd.DataFrame(imputer.transform(X_test), columns=feature_names)
+    X_train, X_val, X_test = X_train.reset_index(drop=True), X_val.reset_index(drop=True), X_test.reset_index(drop=True)
 
     Y_train, Y_val, Y_test = Y_train.reset_index(drop=True), Y_val.reset_index(drop=True), Y_test.reset_index(drop=True)
 
@@ -257,13 +257,19 @@ def main():
 
         print(f"\n--- {name} ---")
 
-        results[name] = model_function(X_train, Y_train, X_val, Y_val, X_test, Y_test, feature_names)
+        params = None
 
-    #pick the best model on validation PR-AUC and report it
+        if TUNE_HYPERPARAMETERS and name in Models.SEARCH_SPACES:
 
-    best = max(results, key=lambda m: results[m]["val_pr_auc"])
+            params = Models.tune_params(name, X_train, Y_train, X_val, Y_val, TUNE_TRIALS, TUNE_SAMPLE_ROWS)
 
-    print(f"\nBest model on validation PR-AUC: {best}")
+        results[name] = model_function(X_train, Y_train, X_val, Y_val, X_test, Y_test, feature_names, params=params)
+
+    #pick the best model on validation ROC-AUC (never test, so the test scores stay unbiased) and report it
+
+    best = max(results, key=lambda m: results[m]["val_roc_auc"])
+
+    print(f"\nBest model on validation ROC-AUC: {best} ({results[best]['val_roc_auc']:.4f})")
 
     roc_ci, pr_ci = Models.bootstrap_ci(Y_test, results[best]["p_test"])
 
@@ -273,10 +279,20 @@ def main():
 
         print("WARNING: test ROC-AUC is unusually high for this task, check the leakage table and SHAP for features that use post-index information")
 
-    Models.plot_curves(results, Y_test, "mdd_hosp90_curves_test.png")
+    Plots.plot_curves(results, Y_test, "mdd_hosp90_curves_test.png")
 
-    Models.plot_reliability(Y_test, results[best]["p_test"], results[best]["p_test_cal"],
+    Plots.plot_reliability(Y_test, results[best]["p_test"], results[best]["p_test_cal"],
                             f"Calibration ({best}, test)", f"mdd_hosp90_reliability_{best}.png")
+
+    #confusion matrix for the best model, and all models side by side at the same alert budget
+
+    Plots.plot_confusion_matrix(results[best], Y_test, best, f"mdd_hosp90_confusion_{best}.png", 5)
+
+    Plots.plot_confusion_comparison(results, Y_test, "mdd_hosp90_confusion_comparison.png", 5)
+
+    Plots.plot_accuracy_comparison(results, Y_test, "mdd_hosp90_accuracy_comparison.png", 5)
+
+    Plots.plot_precision_recall_f1(results, Y_test, "mdd_hosp90_precision_recall_f1.png", 5)
 
         #graph the skew in patients and events across index years
 
@@ -286,11 +302,15 @@ def main():
 
         cuts = [("train/val", dataframe.loc[val_mask, DATE].min()), ("val/test", dataframe.loc[test_mask, DATE].min())]
 
-    Models.plot_skew(dataframe, DATE, LABEL, cuts, "mdd_hosp90_skew.png")
+    Plots.plot_skew(dataframe, DATE, LABEL, cuts, "mdd_hosp90_skew.png")
+
+    #graph how rare the outcome is, overall and in each split
+
+    Plots.plot_outcome_rarity({"train": Y_train, "validation": Y_val, "test": Y_test}, "mdd_hosp90_outcome_rarity.png")
 
     if best in ("xgboost", "lightgbm", "catboost"):
 
-        importance = Models.shap_plots(results[best]["model"], X_test, best)
+        importance = Plots.shap_plots(results[best]["model"], X_test, best)
 
         print("\n--- Top SHAP features ---")
 
