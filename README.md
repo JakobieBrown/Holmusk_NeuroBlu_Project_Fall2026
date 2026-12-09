@@ -11,6 +11,20 @@ This project builds a machine learning pipeline to predict 90-day hospitalisatio
 
 ---
 
+## How to Use
+
+The pipeline reads its data directly from NeuroBlu, so you need an account with access to the NeuroBlu platform to run it.
+
+1. **Get the code.** Download or clone this repository.
+2. **Upload it to NeuroBlu.** Open the Code Studio application on NeuroBlu and upload the four Python files: `Main.py`, `Queries.py`, `Models.py` and `Plots.py`. Keep them in the same folder, since `Main.py` imports the other three.
+3. **Run the pipeline.** Run `Main.py`. It builds the cohort, trains and evaluates every model, and prints the results tables as it goes.
+4. **Expect a slow first run.** The first time, the SQL queries run against the full NeuroBlu data and their results are saved as two dataframes, `MDD_Hosp90_Features` and `MDD_Hosp90_Labels`. Later runs load these saved dataframes instead, so they start much faster. If you change a query in `Queries.py`, delete the saved dataframe it produces so the next run rebuilds it.
+5. **Find the results.** When the run finishes, the graphs are saved as `.png` files in the Data Files section. They include the ROC curves, confusion matrices, accuracy comparison, calibration and hospitalization-rate-over-time charts, plus SHAP feature-importance graphs (`mdd_hosp90_shap_<model>_bar.png` and `_dot.png`) for the model with the best validation score.
+
+Settings such as the split type, the train/validation fractions and whether to tune hyperparameters are at the top of `Main.py`.
+
+---
+
 ## Team
 
 | Name | Role |
