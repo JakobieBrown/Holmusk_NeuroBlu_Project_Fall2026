@@ -1,15 +1,15 @@
 import numpy as np
 import pandas as pd
-import matplotlib.pyplot as plt
-import shap
 import lightgbm as lgb
+from scipy.stats import loguniform, randint, uniform
 from catboost import CatBoostClassifier
 from xgboost import XGBClassifier
 from sklearn.ensemble import RandomForestClassifier
+from sklearn.impute import SimpleImputer
 from sklearn.isotonic import IsotonicRegression
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import (average_precision_score, brier_score_loss, precision_recall_curve,
-                             roc_auc_score, roc_curve)
+from sklearn.metrics import average_precision_score, brier_score_loss, roc_auc_score
+from sklearn.model_selection import ParameterSampler, train_test_split
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
@@ -44,7 +44,8 @@ def _finish(model, X_val, Y_val, X_test, Y_test):
                           "test (recalibrated)": evaluate(Y_test, p_test_cal)}).T
     print(table.T.round(4).to_string())
     return {"model": model, "p_val": p_val, "p_test": p_test, "p_test_cal": p_test_cal,
-            "val_pr_auc": table.loc["validation", "pr_auc"], "table": table}
+            "val_pr_auc": table.loc["validation", "pr_auc"], "val_roc_auc": table.loc["validation", "roc_auc"],
+            "table": table}
 
 
 def calibration_table(y, p, n_bins=10):
@@ -68,133 +69,112 @@ def bootstrap_ci(y, p, n_boot=100, seed=42):
 
 
 # ------------------------------------------------------------------ models ----
-def logreg_model(X_train, Y_train, X_val, Y_val, X_test, Y_test, feature_names):
-    model = make_pipeline(StandardScaler(), LogisticRegression(max_iter=500, C=1.0, random_state=42))
-    model.fit(X_train, Y_train)
-    return _finish(model, X_val, Y_val, X_test, Y_test)
+# Settings used when tuning is off. Tuned values (from tune_params) override these.
+DEFAULTS = {
+    "logreg": {"C": 1.0},
+    "randomforest": {"min_samples_leaf": 50, "max_features": "sqrt"},
+    "xgboost": {"learning_rate": 0.05, "max_depth": 5, "subsample": 0.8, "colsample_bytree": 0.8,
+                "min_child_weight": 5},
+    "lightgbm": {"learning_rate": 0.05, "num_leaves": 31, "min_child_samples": 100, "subsample": 0.8,
+                 "colsample_bytree": 0.8},
+    "catboost": {"learning_rate": 0.05, "depth": 6},
+}
+
+# Ranges the random search draws from. Random forest isn't tuned (it's off by default and slow).
+SEARCH_SPACES = {
+    "logreg": {"C": loguniform(1e-3, 10)},
+    "xgboost": {"learning_rate": loguniform(0.02, 0.2), "max_depth": randint(3, 9),
+                "subsample": uniform(0.6, 0.4), "colsample_bytree": uniform(0.5, 0.5),
+                "min_child_weight": loguniform(1, 100), "reg_lambda": loguniform(0.1, 20)},
+    "lightgbm": {"learning_rate": loguniform(0.02, 0.2), "num_leaves": randint(15, 256),
+                 "min_child_samples": randint(20, 1000), "subsample": uniform(0.6, 0.4),
+                 "colsample_bytree": uniform(0.5, 0.5), "reg_lambda": loguniform(0.1, 20)},
+    "catboost": {"learning_rate": loguniform(0.02, 0.2), "depth": randint(4, 9),
+                 "l2_leaf_reg": loguniform(1, 30), "random_strength": loguniform(0.1, 10)},
+}
 
 
-def randomforest_model(X_train, Y_train, X_val, Y_val, X_test, Y_test, feature_names):
-    model = RandomForestClassifier(n_estimators=300, min_samples_leaf=50, max_features="sqrt",
-                                   n_jobs=-1, random_state=42)
-    model.fit(X_train, Y_train)
-    return _finish(model, X_val, Y_val, X_test, Y_test)
+# Main.py leaves missing values as NaN. The boosted models take NaN directly; logreg and random forest can't,
+# so they fill it here, learning the fill values from training data only. add_indicator=True adds a 0/1
+# "was missing" column for every feature with gaps, so "never measured" stays different from a typical value.
+def _fill_missing():
+    return SimpleImputer(strategy="median", add_indicator=True)
 
 
-def xgboost_model(X_train, Y_train, X_val, Y_val, X_test, Y_test, feature_names):
-    params = dict(n_estimators=2000, learning_rate=0.05, max_depth=5, subsample=0.8,
-                  colsample_bytree=0.8, min_child_weight=5, tree_method="hist",
-                  eval_metric="aucpr", n_jobs=-1, random_state=42)
-    try:  # newer xgboost takes early stopping in the constructor
-        model = XGBClassifier(early_stopping_rounds=100, **params)
-        model.fit(X_train, Y_train, eval_set=[(X_val, Y_val)], verbose=False)
-    except TypeError:  # older xgboost takes it in fit()
-        model = XGBClassifier(**params)
-        model.fit(X_train, Y_train, eval_set=[(X_val, Y_val)], early_stopping_rounds=100, verbose=False)
-    return _finish(model, X_val, Y_val, X_test, Y_test)
+def _train(name, params, X_train, Y_train, X_val, Y_val, patience=100):
+    """Build and fit one model. Boosted models stop adding trees once validation ROC-AUC stops improving."""
+    p = {**DEFAULTS[name], **(params or {})}
+    if name == "logreg":
+        model = make_pipeline(_fill_missing(), StandardScaler(), LogisticRegression(max_iter=500, random_state=42, **p))
+        model.fit(X_train, Y_train)
+    elif name == "randomforest":
+        model = make_pipeline(_fill_missing(), RandomForestClassifier(n_estimators=300, n_jobs=-1, random_state=42, **p))
+        model.fit(X_train, Y_train)
+    elif name == "xgboost":
+        p.update(n_estimators=2000, tree_method="hist", eval_metric="auc", n_jobs=-1, random_state=42)
+        try:  # newer xgboost takes early stopping in the constructor
+            model = XGBClassifier(early_stopping_rounds=patience, **p)
+            model.fit(X_train, Y_train, eval_set=[(X_val, Y_val)], verbose=False)
+        except TypeError:  # older xgboost takes it in fit()
+            model = XGBClassifier(**p)
+            model.fit(X_train, Y_train, eval_set=[(X_val, Y_val)], early_stopping_rounds=patience, verbose=False)
+    elif name == "lightgbm":
+        model = lgb.LGBMClassifier(n_estimators=2000, subsample_freq=1, random_state=42, n_jobs=-1, verbosity=-1, **p)
+        model.fit(X_train, Y_train, eval_set=[(X_val, Y_val)], eval_metric="auc",
+                  callbacks=[lgb.early_stopping(patience, verbose=False)])
+    elif name == "catboost":
+        model = CatBoostClassifier(iterations=2000, eval_metric="AUC", early_stopping_rounds=patience,
+                                   random_seed=42, verbose=0, allow_writing_files=False, **p)
+        model.fit(X_train, Y_train, eval_set=(X_val, Y_val))
+    else:
+        raise ValueError(f"unknown model {name}")
+    return model
 
 
-def lightgbm_model(X_train, Y_train, X_val, Y_val, X_test, Y_test, feature_names):
-    model = lgb.LGBMClassifier(n_estimators=2000, learning_rate=0.05, num_leaves=31, min_child_samples=100,
-                               subsample=0.8, subsample_freq=1, colsample_bytree=0.8,
-                               random_state=42, n_jobs=-1, verbosity=-1)
-    model.fit(X_train, Y_train, eval_set=[(X_val, Y_val)], eval_metric="average_precision",
-              callbacks=[lgb.early_stopping(100, verbose=False)])
-    return _finish(model, X_val, Y_val, X_test, Y_test)
+def _sample(X, Y, n_rows, seed):
+    """Stratified sample, so the hospitalized share stays the same as in the full data."""
+    if len(X) <= n_rows:
+        return X, Y
+    X_s, _, Y_s, _ = train_test_split(X, Y, train_size=n_rows, stratify=Y, random_state=seed)
+    return X_s, Y_s
 
 
-def catboost_model(X_train, Y_train, X_val, Y_val, X_test, Y_test, feature_names):
-    model = CatBoostClassifier(iterations=2000, learning_rate=0.05, depth=6, eval_metric="AUC",
-                               early_stopping_rounds=100, random_seed=42, verbose=0, allow_writing_files=False)
-    model.fit(X_train, Y_train, eval_set=(X_val, Y_val))
-    return _finish(model, X_val, Y_val, X_test, Y_test)
+def tune_params(name, X_train, Y_train, X_val, Y_val, n_trials=20, sample_rows=300_000, seed=42):
+    """Random search over SEARCH_SPACES[name] on a sample of train and validation, scored by validation ROC-AUC.
+    The current DEFAULTS are scored too, so the result is never worse than the hand-picked settings.
+    Returns the winning settings, to pass to the model function as params."""
+    X_s, Y_s = _sample(X_train, Y_train, sample_rows, seed)
+    X_v, Y_v = _sample(X_val, Y_val, sample_rows, seed)
+    candidates = [{}] + [{k: v.item() if hasattr(v, "item") else v for k, v in p.items()}
+                         for p in ParameterSampler(SEARCH_SPACES[name], n_trials, random_state=seed)]
+    rows = []
+    for i, p in enumerate(candidates):
+        model = _train(name, p, X_s, Y_s, X_v, Y_v, patience=50)
+        auc = roc_auc_score(Y_v, model.predict_proba(X_v)[:, 1])
+        rows.append({"trial": "defaults" if i == 0 else i, "val_roc_auc": auc, **p})
+    trials = pd.DataFrame(rows).sort_values("val_roc_auc", ascending=False)
+    print(f"Tuning {name}: {n_trials} tries on {len(X_s):,} train / {len(X_v):,} validation rows")
+    print(trials.head(5).round(4).to_string(index=False))
+    best = candidates[int(np.argmax([r["val_roc_auc"] for r in rows]))]
+    print(f"Chosen settings for {name}: {best or 'defaults'}")
+    return best
 
 
-# ------------------------------------------------------------------- plots ----
-def plot_curves(results, Y_test, filename):
-    fig, ax = plt.subplots(1, 2, figsize=(11, 4.5))
-    for name, r in results.items():
-        fpr, tpr, _ = roc_curve(Y_test, r["p_test"])
-        prec, rec, _ = precision_recall_curve(Y_test, r["p_test"])
-        ax[0].plot(fpr, tpr, label=f"{name} ({roc_auc_score(Y_test, r['p_test']):.3f})")
-        ax[1].plot(rec, prec, label=f"{name} ({average_precision_score(Y_test, r['p_test']):.3f})")
-    ax[0].plot([0, 1], [0, 1], "--", color="gray")
-    ax[0].set(xlabel="False positive rate", ylabel="True positive rate", title="ROC (test)")
-    ax[1].axhline(np.mean(Y_test), ls="--", color="gray")
-    ax[1].set(xlabel="Recall", ylabel="Precision", title="Precision-recall (test)")
-    for a in ax:
-        a.legend(fontsize=8)
-    fig.tight_layout()
-    fig.savefig(filename, dpi=150)
-    plt.close(fig)
+def logreg_model(X_train, Y_train, X_val, Y_val, X_test, Y_test, feature_names, params=None):
+    return _finish(_train("logreg", params, X_train, Y_train, X_val, Y_val), X_val, Y_val, X_test, Y_test)
 
 
-def plot_reliability(Y_test, p_raw, p_cal, title, filename):
-    fig, ax = plt.subplots(figsize=(5.5, 5))
-    for label, p in (("raw", p_raw), ("recalibrated", p_cal)):
-        t = calibration_table(Y_test, p)
-        ax.plot(t["mean_predicted"], t["observed_rate"], marker="o", label=label)
-    top = max(ax.get_xlim()[1], ax.get_ylim()[1])
-    ax.plot([0, top], [0, top], "--", color="gray")
-    ax.set(xlabel="Mean predicted risk", ylabel="Observed rate", title=title)
-    ax.legend()
-    fig.tight_layout()
-    fig.savefig(filename, dpi=150)
-    plt.close(fig)
+def randomforest_model(X_train, Y_train, X_val, Y_val, X_test, Y_test, feature_names, params=None):
+    return _finish(_train("randomforest", params, X_train, Y_train, X_val, Y_val), X_val, Y_val, X_test, Y_test)
 
 
-def plot_skew(dataframe, date_col, label_col, cuts, filename):
-    """Left: share of all patients vs share of all events by index year.
-    Right: outcome rate by index year (log scale; marker size = number of events).
-    cuts = [(label, date), ...] draws dotted lines where the temporal splits begin."""
-    year = dataframe[date_col].dt.year
-    by_year = dataframe.groupby(year)[label_col].agg(rows="size", events="sum")
-    by_year["pct_rows"] = 100 * by_year["rows"] / by_year["rows"].sum()
-    by_year["pct_events"] = 100 * by_year["events"] / by_year["events"].sum()
-    by_year["rate_pct"] = 100 * by_year["events"] / by_year["rows"]
-    overall = 100 * dataframe[label_col].mean()
-    x = by_year.index.values
-
-    fig, ax = plt.subplots(1, 2, figsize=(13, 4.8))
-    ax[0].bar(x - 0.2, by_year["pct_rows"], width=0.4, label="% of all patients")
-    ax[0].bar(x + 0.2, by_year["pct_events"], width=0.4, label="% of all events")
-    ax[0].set(xlabel="Index year", ylabel="Share of total (%)", title="Patients vs events by index year")
-
-    rate = by_year["rate_pct"].where(by_year["events"] > 0)
-    ax[1].plot(x, rate, color="gray", linewidth=1)
-    ax[1].scatter(x, rate, s=20 + 6 * np.sqrt(by_year["events"]), color="tab:blue", zorder=3)
-    ax[1].axhline(overall, ls="--", color="gray", label=f"overall {overall:.3f}%")
-    ax[1].set_yscale("log")
-    ax[1].set(xlabel="Index year", ylabel="Positive rate (%, log scale)", title="Outcome rate by index year (marker size = events)")
-
-    ax[0].legend(fontsize=8, loc="upper left")
-    ax[1].legend(fontsize=8, loc="lower left")
-    for a in ax:
-        a.set_xticks(x[::2])
-        a.tick_params(axis="x", rotation=60)
-        if cuts:
-            for label, d in cuts:
-                pos = d.year - 0.5 + (d.dayofyear - 1) / 365
-                a.axvline(pos, ls=":", color="black")
-                a.text(pos, a.get_ylim()[1], f" {label}", rotation=90, va="top", ha="left", fontsize=8)
-    fig.tight_layout()
-    fig.savefig(filename, dpi=150)
-    plt.close(fig)
+def xgboost_model(X_train, Y_train, X_val, Y_val, X_test, Y_test, feature_names, params=None):
+    return _finish(_train("xgboost", params, X_train, Y_train, X_val, Y_val), X_val, Y_val, X_test, Y_test)
 
 
-def shap_plots(model, X_test, name, sample=20000):
-    X_s = X_test.sample(n=min(sample, len(X_test)), random_state=42)
-    values = shap.TreeExplainer(model).shap_values(X_s)
-    if isinstance(values, list):           # older shap: one array per class
-        values = values[1]
-    elif getattr(values, "ndim", 2) == 3:  # newer shap: (rows, features, classes)
-        values = values[:, :, 1]
-    for kind in ("bar", "dot"):
-        plt.figure()
-        shap.summary_plot(values, X_s, plot_type=kind, show=False, max_display=20)
-        plt.gcf().axes[0].set_title(f"SHAP feature impact ({name}, test sample of {len(X_s):,})")
-        plt.tight_layout()
-        plt.savefig(f"mdd_hosp90_shap_{name}_{kind}.png", dpi=150, bbox_inches="tight")
-        plt.close()
-    importance = pd.DataFrame({"feature": X_s.columns, "mean_abs_shap": np.abs(values).mean(axis=0)})
-    return importance.sort_values("mean_abs_shap", ascending=False)
+def lightgbm_model(X_train, Y_train, X_val, Y_val, X_test, Y_test, feature_names, params=None):
+    return _finish(_train("lightgbm", params, X_train, Y_train, X_val, Y_val), X_val, Y_val, X_test, Y_test)
+
+
+def catboost_model(X_train, Y_train, X_val, Y_val, X_test, Y_test, feature_names, params=None):
+    return _finish(_train("catboost", params, X_train, Y_train, X_val, Y_val), X_val, Y_val, X_test, Y_test)
