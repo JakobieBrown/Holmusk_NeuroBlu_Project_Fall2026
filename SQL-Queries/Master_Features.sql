@@ -29,10 +29,7 @@ WITH cohort AS (
             vo.visit_start_date,
             COALESCE(vo.visit_end_date, vo.visit_start_date) AS visit_end_date
         FROM visit_occurrence vo
-        JOIN care_site cs
-            ON vo.care_site_id = cs.care_site_id
         WHERE vo.visit_concept_id = 9201
-        AND cs.is_psych = 1
     ),
     prior_psych_inpatient AS (
     SELECT
